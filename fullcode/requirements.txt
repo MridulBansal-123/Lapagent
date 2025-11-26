@@ -1,0 +1,19 @@
+python-dotenv==1.2.1
+pydantic==2.12.4
+
+# LangChain / LangGraph
+langchain==1.0.8
+langchain-core==1.1.0
+langchain-google-genai==3.1.0
+langgraph==1.0.3
+langgraph-prebuilt==1.0.5
+langgraph-checkpoint==3.0.1
+
+# Embeddings & Vector Store
+sentence-transformers==2.2.2
+chromadb==0.4.22
+torch==2.9.1
+numpy==2.3.5
+
+# Database
+sqlalchemy==2.0.30

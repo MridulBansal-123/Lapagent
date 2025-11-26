@@ -1,0 +1,8 @@
+.env
+venv
+laptops.dp
+_pycache
+fullcode/_pycache
+fullcode/.env
+fullcode/laptop_db
+fullcode/laptops.db
