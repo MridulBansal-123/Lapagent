@@ -1,14 +1,42 @@
 import json
+import os
 import chromadb
-from sentence_transformers import SentenceTransformer
+import google.generativeai as genai
+from dotenv import load_dotenv
 from db import SessionLocal, Product, Base, engine
 
 # ===========================================================
-# LOAD EMBEDDING MODEL
+# CONFIGURE GEMINI API
 # ===========================================================
-print("📦 Loading embedding model...")
-model = SentenceTransformer("all-MiniLM-L6-v2")
-print("✅ Model loaded!")
+load_dotenv()  # Load from .env file
+
+GEMINI_API_KEY = os.getenv("GEMINI_API_KEY") or os.getenv("GOOGLE_API_KEY")
+if not GEMINI_API_KEY:
+    raise ValueError("GEMINI_API_KEY or GOOGLE_API_KEY environment variable not set")
+genai.configure(api_key=GEMINI_API_KEY)
+
+# ===========================================================
+# GEMINI EMBEDDING MODEL (Free Tier)
+# ===========================================================
+print("📦 Using Gemini embedding model (text-embedding-004)...")
+EMBEDDING_MODEL = "models/text-embedding-004"
+
+
+def get_gemini_embedding(text: str) -> list:
+    """Get embedding from Gemini's free tier embedding model."""
+    try:
+        result = genai.embed_content(
+            model=EMBEDDING_MODEL,
+            content=text,
+            task_type="retrieval_document"  # Use document task for ingestion
+        )
+        return result['embedding']
+    except Exception as e:
+        print(f"⚠️ Gemini embedding error: {e}")
+        raise
+
+
+print("✅ Gemini embedding model ready!")
 
 # ===========================================================
 # CREATE / CONNECT CHROMA DB
@@ -146,7 +174,7 @@ def ingest():
             
             # Prepare for ChromaDB (only store product_id, we'll fetch details from SQL)
             text = build_embedding_text(item)
-            emb = model.encode(text).tolist()
+            emb = get_gemini_embedding(text)  # Use Gemini embedding
             
             ids.append(product_id)
             embeddings.append(emb)

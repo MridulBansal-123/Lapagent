@@ -1,15 +1,27 @@
 import json
 import uuid
+import os
 from datetime import datetime
 from typing import List, Optional, Dict, Any
 
 import chromadb
+import google.generativeai as genai
+from dotenv import load_dotenv
 from langchain_core.tools import tool
 from langchain_core.runnables import RunnableConfig
-from sentence_transformers import SentenceTransformer
 from pydantic import BaseModel, Field
 
 from db import SessionLocal, Product, Order, Cart
+
+# ===========================================================
+# CONFIGURE GEMINI API
+# ===========================================================
+load_dotenv()  # Load from .env file
+
+GEMINI_API_KEY = os.getenv("GEMINI_API_KEY") or os.getenv("GOOGLE_API_KEY")
+if not GEMINI_API_KEY:
+    raise ValueError("GEMINI_API_KEY or GOOGLE_API_KEY environment variable not set")
+genai.configure(api_key=GEMINI_API_KEY)
 
 
 # ===========================================================
@@ -177,7 +189,66 @@ def format_product_card(product: ProductSchema, index: int) -> str:
 # ===========================================================
 print("🔧 Loading tools...")
 
-embedding_model = SentenceTransformer("all-MiniLM-L6-v2")
+# Gemini embedding model (free tier: text-embedding-004)
+EMBEDDING_MODEL = "models/text-embedding-004"
+
+def get_gemini_embedding(text: str) -> List[float]:
+    """Get embedding from Gemini's free tier embedding model."""
+    try:
+        result = genai.embed_content(
+            model=EMBEDDING_MODEL,
+            content=text,
+            task_type="retrieval_query"
+        )
+        return result['embedding']
+    except Exception as e:
+        print(f"⚠️ Gemini embedding error: {e}")
+        raise
+
+def get_gemini_embeddings_batch(texts: List[str]) -> List[List[float]]:
+    """Get embeddings for multiple texts."""
+    embeddings = []
+    for text in texts:
+        embeddings.append(get_gemini_embedding(text))
+    return embeddings
+
+# Gemini LLM for query expansion
+gemini_llm = genai.GenerativeModel("gemini-2.0-flash")
+
+def expand_query_with_llm(user_query: str) -> str:
+    """
+    Expand user query with relevant laptop specs and synonyms using Gemini.
+    This improves semantic search by adding related terms.
+    """
+    expansion_prompt = f"""You are a laptop search query expander. Given a user's laptop search query, 
+expand it with relevant technical specifications and synonyms that would help find matching laptops.
+
+RULES:
+1. Keep the original query intent
+2. Add relevant specs based on use case:
+   - Gaming → high-end GPU (RTX 4060/4070/4080), high refresh rate, 16GB+ RAM, SSD
+   - Programming/Coding → good CPU (i5/i7/Ryzen 5/7), 16GB+ RAM, SSD, good keyboard
+   - Students/College → budget-friendly, portable, lightweight, good battery, 8GB RAM
+   - Business/Office → professional, lightweight, good battery, SSD, Intel Core
+   - Video Editing → powerful GPU, 16GB+ RAM, fast SSD, large display
+   - Machine Learning/AI → NVIDIA GPU with CUDA, high RAM (32GB+), fast storage
+3. Add brand variations if mentioned (e.g., HP → Hewlett-Packard)
+4. Keep response concise (under 100 words)
+5. Return ONLY the expanded query, no explanations
+
+User Query: "{user_query}"
+
+Expanded Query:"""
+
+    try:
+        response = gemini_llm.generate_content(expansion_prompt)
+        expanded = response.text.strip()
+        print(f"🔍 Query expanded: '{user_query}' → '{expanded[:100]}...'")
+        return expanded
+    except Exception as e:
+        print(f"⚠️ Query expansion failed: {e}, using original query")
+        return user_query
+
 chroma_client = chromadb.PersistentClient(path="./laptop_db")
 
 try:
@@ -204,31 +275,39 @@ def get_user_id(config: RunnableConfig) -> str:
 # ===========================================================
 # TOOL: SEMANTIC SEARCH
 # ===========================================================
+# ===========================================================
+# TOOL: SEMANTIC SEARCH
+# ===========================================================
 @tool
 def semantic_search_laptops(
     query: str,
     max_price: Optional[float] = None,
     min_ram: Optional[int] = None,
-    top_k: int = 3
+    top_k: int = 4
 ) -> str:
     """
-    Search laptops using natural language query. Always returns 2-3 products with verified images from database.
+    Search laptops using natural language query. Returns product IDs and JSON data for frontend display.
     
     Args:
-        query: Natural language search (e.g., "gaming laptop with RTX GPU under 80000")
+        query: Natural language search must be such that every aspect of user's requirement gets covered a(e.g., "gaming laptop with RTX GPU under 80000")
         max_price: Maximum price filter in rupees (optional)
         min_ram: Minimum RAM in GB (optional)
         top_k: Number of results (default 3, minimum 2)
     
     Returns:
-        Formatted list of matching laptops with details, verified images, and follow-up questions
+        Brief summary with product IDs and JSON data for frontend. DO NOT repeat specs in your response.
     """
+
+    print(f"query:{query}")
     try:
         # Ensure we always show at least 2-3 products
         top_k = max(top_k, 3)
         
-        # Generate query embedding
-        query_embedding = embedding_model.encode(query).tolist()
+        # Step 1: Expand query using LLM for better semantic matching
+        expanded_query = expand_query_with_llm(query)
+        
+        # Step 2: Generate embedding using Gemini
+        query_embedding = get_gemini_embedding(expanded_query)
         
         # Query ChromaDB for semantic matching
         results = collection.query(
@@ -238,7 +317,7 @@ def semantic_search_laptops(
         )
         
         if not results["ids"][0]:
-            return "❌ No laptops found matching your query. Try different keywords.\n\n❓ **Can you tell me more about what you're looking for?**\n- What's your budget range?\n- What will you primarily use the laptop for?"
+            return "NO_PRODUCTS_FOUND: No laptops found matching the query."
         
         # Collect product IDs and their similarities
         product_candidates = []
@@ -260,15 +339,10 @@ def semantic_search_laptops(
             if product_id in db_products:
                 db_products[product_id].similarity = similarity
         
-        # Filter and format results
-        output = f"🔍 **Here are some laptops matching:** \"{query}\"\n\n"
-        count = 0
-        products_shown = []
+        # Filter results and collect valid products with their similarity scores
+        valid_products = []
         
         for product_id, similarity in product_candidates:
-            if count >= top_k:
-                break
-            
             if product_id not in db_products:
                 continue
                 
@@ -288,45 +362,45 @@ def semantic_search_laptops(
                 except ValueError:
                     pass
             
-            count += 1
-            products_shown.append(product_id)
-            
-            # Use the format_product_card helper with verified image URL
-            output += format_product_card(product, count)
+            # Add to valid products with similarity score
+            valid_products.append((product_id, similarity))
         
-        if count == 0:
-            return "❌ No laptops found matching your filters.\n\n❓ **Let me help you better! Please tell me:**\n- What's your maximum budget?\n- What will you use the laptop for (gaming, work, study)?\n- Any specific brand preference?"
+        if len(valid_products) == 0:
+            return "NO_PRODUCTS_FOUND: No laptops found matching the filters."
         
-        output += f"━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n\n"
+        # Sort by similarity score (highest first) and take top_k
+        valid_products.sort(key=lambda x: x[1], reverse=True)
+        products_shown = [pid for pid, _ in valid_products[:top_k]]
         
-        # Build products array for frontend
+        # Build products array for frontend (this is the main data)
         products_array = []
         for pid in products_shown:
             if pid in db_products:
                 products_array.append(db_products[pid].to_dict())
         
-        # Add products array as JSON at the end (for frontend parsing)
-        output += f"📦 **Products Found:** {len(products_shown)}\n"
-        output += f"🆔 **Product IDs:** {products_shown}\n\n"
+        # Build output with key specs for LLM to create accurate one-liner summaries
+        output = f"SEARCH_RESULTS: Found {len(products_shown)} laptops for query '{query}'.\n\n"
+        output += "PRODUCTS DATA FOR SUMMARIES (use actual specs below for one-liner):\n"
+        for pid in products_shown:
+            if pid in db_products:
+                p = db_products[pid]
+                output += f"\n{pid}: {p.name}\n"
+                output += f"  - Price: ₹{p.price:,.0f}\n"
+                output += f"  - CPU: {p.cpu}\n"
+                output += f"  - RAM: {p.ram}\n"
+                output += f"  - GPU: {p.gpu}\n"
+                output += f"  - Storage: {p.storage}\n"
+                output += f"  - Match Score: {p.similarity:.0%}\n"
+        output += "\nINSTRUCTION: Create a one-liner summary for each product using the ACTUAL specs above. Do not invent features.\n\n"
         
-        # Add follow-up questions
-        output += "❓ **Would you like me to help you further?**\n"
-        output += "   • Want to **compare** any of these laptops?\n"
-        output += "   • Need **more details** on a specific model?\n"
-        output += "   • Looking for something with **different specs**?\n"
-        output += f"   • Ready to **add one to your cart**? Just say 'order {products_shown[0]}' or 'add {products_shown[0]} to cart'\n\n"
-        
-        output += f"💡 *Quick actions: Say 'order {products_shown[0]}' to add to cart, or '{products_shown[0]}' to see details*\n\n"
-        
-        # Append JSON array for frontend (can be parsed)
+        # Append JSON array for frontend (this is what will be displayed)
         output += "---\n"
         output += f"**[PRODUCTS_DATA]**\n```json\n{json.dumps(products_array, indent=2)}\n```"
         
         return output
         
     except Exception as e:
-        return f"❌ Search error: {str(e)}\n\n❓ Please try rephrasing your query or tell me what kind of laptop you need."
-
+        return f"SEARCH_ERROR: {str(e)}"
 
 # ===========================================================
 # TOOL: GET LAPTOP DETAILS
@@ -334,13 +408,13 @@ def semantic_search_laptops(
 @tool
 def get_laptop_details(product_id: str) -> str:
     """
-    Get detailed information about a specific laptop with image.
+    Get detailed information about a specific laptop. Returns JSON data for frontend display.
     
     Args:
         product_id: The product ID (e.g., "prod_1", "prod_12")
     
     Returns:
-        Complete laptop specifications, image, and details with follow-up options
+        Brief confirmation with product ID and JSON data. DO NOT repeat specs in your response.
     """
     session = SessionLocal()
     try:
@@ -349,49 +423,7 @@ def get_laptop_details(product_id: str) -> str:
         ).first()
         
         if not product:
-            # Show some alternatives
-            return (
-                f"❌ Product with ID '{product_id}' not found.\n\n"
-                f"💡 **What would you like to do?**\n"
-                f"   • Search for laptops by typing what you need\n"
-                f"   • Get recommendations by telling me your use case\n"
-                f"   • Browse gaming, office, or student laptops"
-            )
-        
-        # Build detailed response with image
-        output = "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n"
-        output += f"📱 **{product.name}**\n"
-        output += "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n\n"
-        
-        # Add image if available
-        if product.image_url and product.image_url != 'unknown' and str(product.image_url).startswith('http'):
-            output += f"🖼️ **Product Image:**\n{product.image_url}\n\n"
-        
-        output += (
-            f"🆔 **Product ID:** `{product.product_id}`\n"
-            f"💰 **Price:** ₹{product.price:,.0f}\n"
-            f"📦 **Availability:** {'✅ In Stock - Ready to Ship!' if product.in_stock else '❌ Out of Stock'}\n\n"
-            f"━━━━━━ **SPECIFICATIONS** ━━━━━━\n\n"
-            f"🔲 **Processor:** {product.cpu}\n"
-            f"🧠 **RAM:** {product.ram}\n"
-            f"💾 **Storage:** {product.storage}\n"
-            f"🎮 **Graphics:** {product.gpu}\n\n"
-        )
-        
-        if product.description and product.description != 'unknown':
-            output += f"📝 **Description:**\n{product.description}\n\n"
-        
-        if product.product_url and product.product_url != 'unknown':
-            output += f"🔗 **Product URL:** {product.product_url}\n\n"
-        
-        output += "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n\n"
-        
-        # Add actionable follow-ups with clear product ID
-        output += "❓ **What would you like to do next?**\n"
-        output += f"   • Say **'order {product.product_id}'** or **'add {product.product_id} to cart'** to purchase\n"
-        output += f"   • Say **'compare {product.product_id} with prod_X'** to compare\n"
-        output += f"   • Say **'show similar to {product.product_id}'** to see alternatives\n"
-        output += "   • Ask me anything about this laptop!\n\n"
+            return f"PRODUCT_NOT_FOUND: Product '{product_id}' does not exist in database."
         
         # Add product data for frontend (as array for consistency)
         schema = ProductSchema(
@@ -409,13 +441,20 @@ def get_laptop_details(product_id: str) -> str:
             in_stock=product.in_stock
         )
         products_array = [schema.to_dict()]
+        
+        # Minimal output - frontend displays the actual product card
+        output = f"PRODUCT_DETAILS: Found {product_id} - {product.name}\n"
+        output += f"PRICE: ₹{product.price:,.0f}\n"
+        output += f"IN_STOCK: {'Yes' if product.in_stock else 'No'}\n"
+        output += "NOTE: Full details are in the JSON below. Do not repeat specs in your response.\n\n"
+        
         output += "---\n"
         output += f"**[PRODUCTS_DATA]**\n```json\n{json.dumps(products_array, indent=2)}\n```"
         
         return output
         
     except Exception as e:
-        return f"❌ Error fetching details: {str(e)}"
+        return f"ERROR: {str(e)}"
     finally:
         session.close()
 
@@ -426,19 +465,19 @@ def get_laptop_details(product_id: str) -> str:
 @tool
 def compare_laptops(product_ids: List[str]) -> str:
     """
-    Compare multiple laptops side by side.
+    Compare multiple laptops side by side. Returns JSON data for frontend comparison display.
     
     Args:
         product_ids: List of product IDs to compare (e.g., ["prod_1", "prod_2", "prod_3"])
     
     Returns:
-        Side-by-side comparison table with product IDs for ordering
+        Brief summary with product IDs and JSON data. DO NOT repeat specs in your response.
     """
     if len(product_ids) < 2:
-        return "❌ Please provide at least 2 product IDs to compare."
+        return "COMPARE_ERROR: Need at least 2 product IDs to compare."
     
     if len(product_ids) > 4:
-        return "❌ Please compare maximum 4 laptops at a time for readability."
+        return "COMPARE_ERROR: Maximum 4 laptops can be compared at once."
     
     session = SessionLocal()
     try:
@@ -447,38 +486,10 @@ def compare_laptops(product_ids: List[str]) -> str:
         ).all()
         
         if not products:
-            return "❌ No products found with the given IDs."
+            return "COMPARE_ERROR: No products found with the given IDs."
         
         if len(products) < 2:
-            return f"❌ Only found {len(products)} product(s). Need at least 2 to compare."
-        
-        # Build comparison
-        output = "📊 **Laptop Comparison**\n\n"
-        
-        # Header with Product IDs
-        output += "| Spec | " + " | ".join(f"**{p.product_id}**" for p in products) + " |\n"
-        output += "|------|" + "|".join(["------"] * len(products)) + "|\n"
-        
-        # Name row
-        output += "| 📛 Name | " + " | ".join(p.name[:25] + "..." if len(p.name) > 25 else p.name for p in products) + " |\n"
-        
-        # Price row
-        output += "| 💰 Price | " + " | ".join(f"₹{p.price:,.0f}" for p in products) + " |\n"
-        
-        # CPU row
-        output += "| 🔲 CPU | " + " | ".join((p.cpu[:20] + "..." if len(str(p.cpu)) > 20 else str(p.cpu)) for p in products) + " |\n"
-        
-        # RAM row
-        output += "| 🧠 RAM | " + " | ".join(str(p.ram) for p in products) + " |\n"
-        
-        # Storage row
-        output += "| 💾 Storage | " + " | ".join(str(p.storage) for p in products) + " |\n"
-        
-        # GPU row
-        output += "| 🎮 GPU | " + " | ".join((p.gpu[:20] + "..." if len(str(p.gpu)) > 20 else str(p.gpu)) for p in products) + " |\n"
-        
-        # Stock row
-        output += "| 📦 Stock | " + " | ".join("✅ Yes" if p.in_stock else "❌ No" for p in products) + " |\n"
+            return f"COMPARE_ERROR: Only found {len(products)} product(s). Need at least 2 to compare."
         
         # Find best value
         min_price = min(p.price for p in products)
@@ -509,14 +520,23 @@ def compare_laptops(product_ids: List[str]) -> str:
             )
             products_array.append(schema.to_dict())
         
+        # Find best value
+        min_price = min(p.price for p in products)
+        best_value = [p for p in products if p.price == min_price][0]
+        
+        # Minimal output - frontend displays the comparison from JSON
+        output = f"COMPARISON: Comparing {len(products)} laptops: {', '.join(p.product_id for p in products)}\n"
+        output += f"BEST_VALUE: {best_value.product_id} at ₹{best_value.price:,.0f}\n"
+        output += "NOTE: Full comparison details are in the JSON below. Do not repeat specs in your response.\n\n"
+        
         # Append JSON for frontend
-        output += "\n\n---\n"
+        output += "---\n"
         output += f"**[PRODUCTS_DATA]**\n```json\n{json.dumps(products_array, indent=2)}\n```"
         
         return output
         
     except Exception as e:
-        return f"❌ Comparison error: {str(e)}"
+        return f"COMPARISON_ERROR: {str(e)}"
     finally:
         session.close()
 
@@ -530,14 +550,14 @@ def get_recommendations(
     budget: Optional[float] = None
 ) -> str:
     """
-    Get laptop recommendations based on use case and budget. Always shows 2-3 products with images.
+    Get laptop recommendations based on use case and budget. Returns JSON data for frontend.
     
     Args:
         use_case: What you'll use the laptop for (gaming, coding, office, video editing, student, general)
         budget: Maximum budget in rupees (optional)
     
     Returns:
-        Recommended laptops for the use case with images and follow-up questions
+        Brief summary with product IDs and JSON data. DO NOT repeat specs in your response.
     """
     # Map use cases to search queries
     use_case_queries = {
@@ -563,35 +583,20 @@ def get_recommendations(
     if not query:
         query = f"laptop for {use_case} good performance reliable"
     
-    # Call semantic search (will show 2-3 products with images)
+    # Call semantic search (will return JSON data)
     result = semantic_search_laptops.invoke({
         "query": query,
         "max_price": budget,
-        "top_k": 3  # Always show at least 3 recommendations
+        "top_k": 3
     })
     
-    header = f"🎯 **Top Recommendations for: {use_case.title()}**\n"
+    # Add context about what was searched
+    header = f"RECOMMENDATIONS: For use case '{use_case}'"
     if budget:
-        header += f"💰 Budget: Up to ₹{budget:,.0f}\n"
+        header += f" with budget up to ₹{budget:,.0f}"
     header += "\n"
     
-    # Add personalized follow-up based on use case
-    footer = "\n\n❓ **A few questions to help me refine recommendations:**\n"
-    
-    if "gaming" in use_case.lower():
-        footer += "   • Do you prefer high FPS or better graphics quality?\n"
-        footer += "   • Any preference for screen size (15.6\" or 17.3\")?\n"
-    elif "coding" in use_case.lower() or "programming" in use_case.lower():
-        footer += "   • Do you need Linux compatibility?\n"
-        footer += "   • Will you be running VMs or Docker containers?\n"
-    elif "student" in use_case.lower():
-        footer += "   • Do you need it for specific courses (engineering, design)?\n"
-        footer += "   • How important is portability for you?\n"
-    else:
-        footer += "   • Is portability important to you?\n"
-        footer += "   • Do you have any brand preferences?\n"
-    
-    return header + result + footer
+    return header + result
 
 
 # ===========================================================
@@ -600,13 +605,13 @@ def get_recommendations(
 @tool
 def find_similar_laptops(product_id: str) -> str:
     """
-    Find laptops similar to a given product. Shows 2-3 alternatives with images.
+    Find laptops similar to a given product. Returns JSON data for frontend.
     
     Args:
         product_id: The product ID to find similar laptops for (e.g., "prod_1")
     
     Returns:
-        List of similar laptops with images and details
+        Brief summary with similar product IDs and JSON data. DO NOT repeat specs in your response.
     """
     session = SessionLocal()
     try:
@@ -616,7 +621,7 @@ def find_similar_laptops(product_id: str) -> str:
         ).first()
         
         if not product:
-            return f"❌ Product '{product_id}' not found. Please search for laptops first."
+            return f"PRODUCT_NOT_FOUND: Product '{product_id}' does not exist."
         
         # Build a query based on the product's specs
         search_query = f"{product.name} {product.cpu} {product.ram} {product.gpu}"
@@ -628,13 +633,13 @@ def find_similar_laptops(product_id: str) -> str:
             "top_k": 4  # Get 4 to exclude the original
         })
         
-        header = f"🔄 **Laptops Similar to {product.name}**\n"
-        header += f"(Price range: ₹{product.price * 0.7:,.0f} - ₹{product.price * 1.3:,.0f})\n\n"
+        header = f"SIMILAR_LAPTOPS: Found alternatives to {product_id} ({product.name})\n"
+        header += f"PRICE_RANGE: ₹{product.price * 0.7:,.0f} - ₹{product.price * 1.3:,.0f}\n"
         
         return header + result
         
     except Exception as e:
-        return f"❌ Error finding similar laptops: {str(e)}"
+        return f"ERROR: {str(e)}"
     finally:
         session.close()
 
